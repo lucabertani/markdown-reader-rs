@@ -501,10 +501,10 @@ impl<'a> DrawCtx<'a> {
                         .corner_radius(CornerRadius::same(6))
                         .inner_margin(Vec2::new(16.0 * z, 12.0 * z))
                         .show(ui, |ui| {
-                            ui.set_width((width - 32.0 * z).max(80.0));
+                            let inner_w = (width - 32.0 * z).max(80.0);
+                            ui.set_width(inner_w);
                             let mut job = LayoutJob::default();
-                            job.wrap.max_width = (width - 32.0 * z).max(80.0);
-                            job.halign = egui::Align::Center;
+                            job.wrap.max_width = inner_w;
                             job.append(
                                 rendered,
                                 0.0,
@@ -515,7 +515,9 @@ impl<'a> DrawCtx<'a> {
                                     ..Default::default()
                                 },
                             );
-                            self.emit_galley(ui, job, Vec::new(), &[]);
+                            ui.vertical_centered(|ui| {
+                                self.emit_galley(ui, job, Vec::new(), &[]);
+                            });
                         });
                     ui.add_space(12.0 * z);
                 }
