@@ -1,0 +1,47 @@
+[package]
+name = "markdown-preview"
+version = "0.1.0"
+edition = "2021"
+description = "Simple, fast, native cross-platform Markdown reader in Rust"
+license = "MIT"
+
+[[bin]]
+name = "markdown-preview"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = [
+    "accesskit",
+    "default_fonts",
+    "glow",
+    "wayland",
+    "x11",
+] }
+egui = "0.31"
+pulldown-cmark = { version = "0.13", default-features = false }
+syntect = { version = "5.2", default-features = false, features = ["default-fancy"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+directories = "5"
+notify = "7"
+open = "5"
+which = "7"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+resvg = "0.45"
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+rfd = "0.15"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal"] }
+
+[target.'cfg(target_os = "windows")'.build-dependencies]
+winres = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

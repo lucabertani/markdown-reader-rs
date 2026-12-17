@@ -1,0 +1,197 @@
+name: Build & Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  meta:
+    name: Read version from Cargo.toml
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract version
+        id: ver
+        run: |
+          VERSION=$(grep -m1 '^version' Cargo.toml | sed -E 's/version\s*=\s*"([^"]+)"/\1/')
+          if [ -z "$VERSION" ]; then
+            echo "Could not read version from Cargo.toml"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Detected version: $VERSION (tag v$VERSION)"
+
+  build-windows:
+    name: Windows (x86_64 static CRT)
+    needs: meta
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x86_64-crt-static
+      - name: Build release
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo build --release --target x86_64-pc-windows-msvc
+      - name: Verify no external runtime DLLs
+        shell: pwsh
+        run: |
+          $dumpbin = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\*\*\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($dumpbin) {
+            & $dumpbin.FullName /DEPENDENTS target/x86_64-pc-windows-msvc/release/markdown-preview.exe
+          }
+      - name: Package zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Compress-Archive -Path target/x86_64-pc-windows-msvc/release/markdown-preview.exe, LICENSE -DestinationPath dist/markdown-preview-${{ needs.meta.outputs.tag }}-windows-x86_64.zip -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: markdown-preview-windows-x86_64
+          path: dist/*.zip
+
+  build-macos:
+    name: macOS (Universal .app)
+    needs: meta
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-universal
+      - name: Build arm64 & x86_64
+        run: |
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+      - name: Create Universal .app bundle
+        run: |
+          VERSION="${{ needs.meta.outputs.version }}"
+          TAG="${{ needs.meta.outputs.tag }}"
+          APP="dist/Markdown Preview.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          lipo -create \
+            target/aarch64-apple-darwin/release/markdown-preview \
+            target/x86_64-apple-darwin/release/markdown-preview \
+            -output "$APP/Contents/MacOS/markdown-preview"
+          chmod +x "$APP/Contents/MacOS/markdown-preview"
+
+          if command -v sips >/dev/null && command -v iconutil >/dev/null && [ -f assets/icon.png ]; then
+            mkdir -p icon.iconset
+            for s in 16 32 128 256; do
+              sips -z $s $s assets/icon.png --out "icon.iconset/icon_${s}x${s}.png" >/dev/null
+            done
+            iconutil -c icns icon.iconset -o "$APP/Contents/Resources/AppIcon.icns" || true
+            rm -rf icon.iconset
+          fi
+
+          cat > "$APP/Contents/Info.plist" << EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>Markdown Preview</string>
+            <key>CFBundleDisplayName</key>
+            <string>Markdown Preview</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.markdown-preview.reader</string>
+            <key>CFBundleVersion</key>
+            <string>${VERSION}</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VERSION}</string>
+            <key>CFBundleExecutable</key>
+            <string>markdown-preview</string>
+            <key>CFBundleIconFile</key>
+            <string>AppIcon</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+            <key>CFBundleDocumentTypes</key>
+            <array>
+              <dict>
+                <key>CFBundleTypeName</key>
+                <string>Markdown Document</string>
+                <key>CFBundleTypeRole</key>
+                <string>Viewer</string>
+                <key>LSItemContentTypes</key>
+                <array>
+                  <string>net.daringfireball.markdown</string>
+                  <string>public.plain-text</string>
+                </array>
+              </dict>
+            </array>
+          </dict>
+          </plist>
+          EOF
+
+          echo "=== Linked libraries ==="
+          otool -L "$APP/Contents/MacOS/markdown-preview"
+          (cd dist && zip -r -y "markdown-preview-${TAG}-macos-universal.zip" "Markdown Preview.app")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: markdown-preview-macos-universal
+          path: dist/*.zip
+
+  build-linux:
+    name: Linux (x86_64 glibc-2.35 minimal)
+    needs: meta
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-x86_64-ubuntu22
+      - name: Install build headers (X11/Wayland/GL are loaded via dlopen)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libxkbcommon-dev libwayland-dev libxcb-shape0-dev libxcb-xfixes0-dev libgl1-mesa-dev
+      - name: Build release
+        run: cargo build --release --target x86_64-unknown-linux-gnu
+      - name: Verify minimal dynamic dependencies
+        run: ldd target/x86_64-unknown-linux-gnu/release/markdown-preview
+      - name: Package tar.gz
+        run: |
+          mkdir -p dist
+          cp target/x86_64-unknown-linux-gnu/release/markdown-preview dist/
+          cp LICENSE dist/
+          tar -C dist -czf "dist/markdown-preview-${{ needs.meta.outputs.tag }}-linux-x86_64.tar.gz" markdown-preview LICENSE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: markdown-preview-linux-x86_64
+          path: dist/*.tar.gz
+
+  release:
+    name: Publish GitHub Release
+    needs: [meta, build-windows, build-macos, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.meta.outputs.tag }}
+          name: ${{ needs.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          files: artifacts/*
+          generate_release_notes: true
