@@ -18,7 +18,7 @@ jobs:
       - name: Extract version
         id: ver
         run: |
-          VERSION=$(grep -m1 '^version' Cargo.toml | sed -E 's/version\s*=\s*"([^"]+)"/\1/')
+          VERSION=$(grep -m1 '^version' Cargo.toml | sed -E 's/version[[:space:]]*=[[:space:]]*"([^"]+)"/\1/')
           if [ -z "$VERSION" ]; then
             echo "Could not read version from Cargo.toml"
             exit 1
@@ -28,37 +28,94 @@ jobs:
           echo "Detected version: $VERSION (tag v$VERSION)"
 
   build-windows:
-    name: Windows (x86_64 static CRT)
+    name: Windows (${{ matrix.arch }} static CRT)
     needs: meta
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+          - arch: arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-pc-windows-msvc
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
-          key: windows-x86_64-crt-static
+          key: windows-${{ matrix.arch }}-crt-static
       - name: Build release
         shell: pwsh
         env:
           RUSTFLAGS: "-C target-feature=+crt-static"
-        run: cargo build --release --target x86_64-pc-windows-msvc
+        run: cargo build --release --target ${{ matrix.target }}
       - name: Verify no external runtime DLLs
         shell: pwsh
         run: |
-          $dumpbin = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\*\*\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          $dumpbin = Get-ChildItem "C:\Program Files*\Microsoft Visual Studio\*\*\VC\Tools\MSVC\*\bin\Host*\*\dumpbin.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
           if ($dumpbin) {
-            & $dumpbin.FullName /DEPENDENTS target/x86_64-pc-windows-msvc/release/markdown-preview.exe
+            & $dumpbin.FullName /DEPENDENTS "target/${{ matrix.target }}/release/markdown-preview.exe"
           }
       - name: Package zip
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Compress-Archive -Path target/x86_64-pc-windows-msvc/release/markdown-preview.exe, LICENSE -DestinationPath dist/markdown-preview-${{ needs.meta.outputs.tag }}-windows-x86_64.zip -Force
+          Compress-Archive `
+            -Path "target/${{ matrix.target }}/release/markdown-preview.exe", LICENSE `
+            -DestinationPath "dist/markdown-preview-${{ needs.meta.outputs.tag }}-windows-${{ matrix.arch }}.zip" `
+            -CompressionLevel Optimal `
+            -Force
       - uses: actions/upload-artifact@v4
         with:
-          name: markdown-preview-windows-x86_64
+          name: markdown-preview-windows-${{ matrix.arch }}
+          path: dist/*.zip
+
+  build-linux:
+    name: Linux (${{ matrix.arch }} glibc-2.35)
+    needs: meta
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - arch: arm64
+            runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-${{ matrix.arch }}-ubuntu22
+      - name: Install build headers (X11/Wayland/GL are loaded via dlopen)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config zip libxkbcommon-dev libwayland-dev libxcb-shape0-dev libxcb-xfixes0-dev libgl1-mesa-dev
+      - name: Build release
+        run: cargo build --release --target ${{ matrix.target }}
+      - name: Verify minimal dynamic dependencies
+        run: ldd "target/${{ matrix.target }}/release/markdown-preview"
+      - name: Package zip
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/markdown-preview" dist/
+          chmod +x dist/markdown-preview
+          cp LICENSE dist/
+          (cd dist && zip -9 "markdown-preview-${{ needs.meta.outputs.tag }}-linux-${{ matrix.arch }}.zip" markdown-preview LICENSE)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: markdown-preview-linux-${{ matrix.arch }}
           path: dist/*.zip
 
   build-macos:
@@ -141,47 +198,15 @@ jobs:
 
           echo "=== Linked libraries ==="
           otool -L "$APP/Contents/MacOS/markdown-preview"
-          (cd dist && zip -r -y "markdown-preview-${TAG}-macos-universal.zip" "Markdown Preview.app")
+          (cd dist && zip -9 -r -y "markdown-preview-${TAG}-macos-universal.zip" "Markdown Preview.app")
       - uses: actions/upload-artifact@v4
         with:
           name: markdown-preview-macos-universal
           path: dist/*.zip
 
-  build-linux:
-    name: Linux (x86_64 glibc-2.35 minimal)
-    needs: meta
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-unknown-linux-gnu
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: linux-x86_64-ubuntu22
-      - name: Install build headers (X11/Wayland/GL are loaded via dlopen)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config libxkbcommon-dev libwayland-dev libxcb-shape0-dev libxcb-xfixes0-dev libgl1-mesa-dev
-      - name: Build release
-        run: cargo build --release --target x86_64-unknown-linux-gnu
-      - name: Verify minimal dynamic dependencies
-        run: ldd target/x86_64-unknown-linux-gnu/release/markdown-preview
-      - name: Package tar.gz
-        run: |
-          mkdir -p dist
-          cp target/x86_64-unknown-linux-gnu/release/markdown-preview dist/
-          cp LICENSE dist/
-          tar -C dist -czf "dist/markdown-preview-${{ needs.meta.outputs.tag }}-linux-x86_64.tar.gz" markdown-preview LICENSE
-      - uses: actions/upload-artifact@v4
-        with:
-          name: markdown-preview-linux-x86_64
-          path: dist/*.tar.gz
-
   release:
     name: Publish GitHub Release
-    needs: [meta, build-windows, build-macos, build-linux]
+    needs: [meta, build-windows, build-linux, build-macos]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -193,5 +218,5 @@ jobs:
           tag_name: ${{ needs.meta.outputs.tag }}
           name: ${{ needs.meta.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          files: artifacts/*
+          files: artifacts/*.zip
           generate_release_notes: true
