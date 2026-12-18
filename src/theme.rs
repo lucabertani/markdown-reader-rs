@@ -1,4 +1,5 @@
 use egui::{Color32, FontData, FontDefinitions, FontFamily, FontId, Stroke, Visuals};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 pub const FONT_REGULAR: &str = "inter_regular";
@@ -59,16 +60,20 @@ pub fn setup_fonts(ctx: &egui::Context) {
         .cloned()
         .unwrap_or_default();
 
+    let system_fallbacks = load_system_fallback_fonts(&mut fonts);
+    let prop_fallbacks = with_system_fallbacks(&default_prop, &system_fallbacks);
+    let mono_fallbacks = with_system_fallbacks(&default_mono, &system_fallbacks);
+
     // Primary Proportional & Monospace
     let mut prop = vec![FONT_REGULAR.to_owned()];
-    prop.extend(default_prop.iter().cloned());
+    prop.extend(prop_fallbacks.iter().cloned());
     fonts.families.insert(FontFamily::Proportional, prop);
 
     let mut mono = vec![FONT_MONO.to_owned()];
-    mono.extend(default_mono.iter().cloned());
+    mono.extend(mono_fallbacks.iter().cloned());
     fonts.families.insert(FontFamily::Monospace, mono);
 
-    // Explicit weight/style families (with fallback to Inter Regular and egui defaults for Unicode)
+    // Explicit weight/style families (with fallback to primary, egui defaults, and system Unicode fonts)
     for (name, primary, is_mono) in [
         (FONT_BOLD, FONT_BOLD, false),
         (FONT_ITALIC, FONT_ITALIC, false),
@@ -78,15 +83,196 @@ pub fn setup_fonts(ctx: &egui::Context) {
         let mut list = vec![primary.to_owned()];
         if is_mono {
             list.push(FONT_MONO.to_owned());
-            list.extend(default_mono.iter().cloned());
+            list.extend(mono_fallbacks.iter().cloned());
         } else {
             list.push(FONT_REGULAR.to_owned());
-            list.extend(default_prop.iter().cloned());
+            list.extend(prop_fallbacks.iter().cloned());
         }
         fonts.families.insert(FontFamily::Name(name.into()), list);
     }
 
     ctx.set_fonts(fonts);
+}
+
+/// Inserts system fallback fonts before egui's `emoji-icon-font` so technical
+/// symbols (e.g. `⌘⌥⌃⇧`) render with a consistent crisp outline while keeping
+/// `NotoEmoji-Regular` for emoji.
+fn with_system_fallbacks(defaults: &[String], system: &[String]) -> Vec<String> {
+    if system.is_empty() {
+        return defaults.to_vec();
+    }
+    let mut out = Vec::with_capacity(defaults.len() + system.len());
+    let mut inserted = false;
+    for name in defaults {
+        if !inserted && name == "emoji-icon-font" {
+            out.extend(system.iter().cloned());
+            inserted = true;
+        }
+        out.push(name.clone());
+    }
+    if !inserted {
+        out.extend(system.iter().cloned());
+    }
+    out
+}
+
+/// Loads platform-native symbol and Unicode fallback fonts from disk at runtime
+/// so glyphs missing from the bundled Latin subsets (such as `⌥`, `⌃`, `⇧`, `⌘`,
+/// box-drawing, math symbols, and arrows) render properly without bloating the
+/// binary. Each file is validated with `ab_glyph` before insertion because
+/// `epaint` panics on unparseable font data.
+fn load_system_fallback_fonts(fonts: &mut FontDefinitions) -> Vec<String> {
+    let mut loaded = Vec::new();
+    let mut loaded_paths: Vec<(PathBuf, u32)> = Vec::new();
+    for (group, candidates) in system_fallback_candidates() {
+        for (path, index) in candidates {
+            if loaded_paths.iter().any(|(p, i)| *p == path && *i == index) {
+                break;
+            }
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            if ab_glyph::FontRef::try_from_slice_and_index(&bytes, index).is_err() {
+                continue;
+            }
+            let key = format!("sys_fallback_{group}");
+            let mut data = FontData::from_owned(bytes);
+            data.index = index;
+            fonts.font_data.insert(key.clone(), Arc::new(data));
+            loaded.push(key);
+            loaded_paths.push((path, index));
+            break;
+        }
+    }
+    loaded
+}
+
+#[cfg(target_os = "windows")]
+fn system_fallback_candidates() -> Vec<(&'static str, Vec<(PathBuf, u32)>)> {
+    let fonts_dir = std::env::var_os("WINDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("Fonts");
+    vec![
+        (
+            "symbols",
+            vec![
+                (fonts_dir.join("seguisym.ttf"), 0),
+                (fonts_dir.join("cambria.ttc"), 0),
+                (fonts_dir.join("arial.ttf"), 0),
+            ],
+        ),
+        (
+            "text",
+            vec![
+                (fonts_dir.join("segoeui.ttf"), 0),
+                (fonts_dir.join("arial.ttf"), 0),
+            ],
+        ),
+    ]
+}
+
+#[cfg(target_os = "macos")]
+fn system_fallback_candidates() -> Vec<(&'static str, Vec<(PathBuf, u32)>)> {
+    vec![
+        (
+            "symbols",
+            vec![
+                (PathBuf::from("/System/Library/Fonts/Apple Symbols.ttf"), 0),
+                (
+                    PathBuf::from("/System/Library/Fonts/Supplemental/Apple Symbols.ttf"),
+                    0,
+                ),
+                (PathBuf::from("/System/Library/Fonts/Symbol.ttf"), 0),
+            ],
+        ),
+        (
+            "text",
+            vec![
+                (PathBuf::from("/System/Library/Fonts/LucidaGrande.ttc"), 0),
+                (
+                    PathBuf::from("/System/Library/Fonts/Supplemental/Arial Unicode.ttf"),
+                    0,
+                ),
+                (PathBuf::from("/System/Library/Fonts/SFNS.ttf"), 0),
+            ],
+        ),
+    ]
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn system_fallback_candidates() -> Vec<(&'static str, Vec<(PathBuf, u32)>)> {
+    vec![
+        (
+            "symbols2",
+            vec![
+                (
+                    PathBuf::from("/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf"),
+                    0,
+                ),
+                (
+                    PathBuf::from("/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf"),
+                    0,
+                ),
+                (
+                    PathBuf::from("/usr/share/fonts/google-noto/NotoSansSymbols2-Regular.ttf"),
+                    0,
+                ),
+            ],
+        ),
+        (
+            "symbols",
+            vec![
+                (
+                    PathBuf::from("/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf"),
+                    0,
+                ),
+                (
+                    PathBuf::from("/usr/share/fonts/noto/NotoSansSymbols-Regular.ttf"),
+                    0,
+                ),
+                (
+                    PathBuf::from("/usr/share/fonts/google-noto/NotoSansSymbols-Regular.ttf"),
+                    0,
+                ),
+            ],
+        ),
+        (
+            "math",
+            vec![
+                (
+                    PathBuf::from("/usr/share/fonts/truetype/noto/NotoSansMath-Regular.ttf"),
+                    0,
+                ),
+                (
+                    PathBuf::from("/usr/share/fonts/noto/NotoSansMath-Regular.ttf"),
+                    0,
+                ),
+                (
+                    PathBuf::from("/usr/share/fonts/google-noto/NotoSansMath-Regular.ttf"),
+                    0,
+                ),
+            ],
+        ),
+        (
+            "text",
+            vec![
+                (
+                    PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+                    0,
+                ),
+                (PathBuf::from("/usr/share/fonts/TTF/DejaVuSans.ttf"), 0),
+                (
+                    PathBuf::from("/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf"),
+                    0,
+                ),
+                (
+                    PathBuf::from("/usr/share/fonts/truetype/freefont/FreeSans.ttf"),
+                    0,
+                ),
+            ],
+        ),
+    ]
 }
 
 pub fn font_id(size: f32, bold: bool, italic: bool, code: bool) -> FontId {
@@ -229,5 +415,64 @@ impl Palette {
         visuals.widgets.active.weak_bg_fill = self.hover_strong;
         visuals.widgets.active.bg_stroke = Stroke::NONE;
         ctx.set_visuals(visuals);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn with_system_fallbacks_inserts_before_emoji_icon_font() {
+        let defaults = vec![
+            "Ubuntu-Light".to_owned(),
+            "NotoEmoji-Regular".to_owned(),
+            "emoji-icon-font".to_owned(),
+        ];
+        let sys = vec!["sys_a".to_owned(), "sys_b".to_owned()];
+        assert_eq!(
+            with_system_fallbacks(&defaults, &sys),
+            vec![
+                "Ubuntu-Light",
+                "NotoEmoji-Regular",
+                "sys_a",
+                "sys_b",
+                "emoji-icon-font",
+            ]
+        );
+        assert_eq!(with_system_fallbacks(&defaults, &[]), defaults);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_system_fallback_covers_unicode_symbols() {
+        let ctx = egui::Context::default();
+        setup_fonts(&ctx);
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+
+        let families = [
+            FontFamily::Proportional,
+            FontFamily::Monospace,
+            FontFamily::Name(FONT_BOLD.into()),
+            FontFamily::Name(FONT_ITALIC.into()),
+            FontFamily::Name(FONT_BOLD_ITALIC.into()),
+            FontFamily::Name(FONT_MONO_BOLD.into()),
+        ];
+        let required = [
+            '⌘', '⌥', '⌃', '⇧', '⎋', '⏎', '⌫', '⌦', '─', '│', '►', '✓', '✗', '√', '∑', '∞', 'α',
+            'β', 'ʸ', 'ˣ', 'ᵢ', 'ⱼ',
+        ];
+        ctx.fonts(|fonts| {
+            for family in &families {
+                let fid = FontId::new(14.0, family.clone());
+                for ch in required {
+                    assert!(
+                        fonts.has_glyph(&fid, ch),
+                        "missing glyph for {ch:?} (U+{:04X}) in family {family:?}",
+                        ch as u32
+                    );
+                }
+            }
+        });
     }
 }
